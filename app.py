@@ -8,6 +8,7 @@ import io
 import base64
 import json
 import traceback
+import numpy as np
 from flask import Flask, render_template_string, request
 import matplotlib
 matplotlib.use("Agg")
@@ -31,7 +32,8 @@ STATIONS = [
     ("UTY:CA:MSNT", "Upper Tyndall Creek", 11430, "Southern Sierra",  36.650,  -118.397),
     ("CHP:CA:MSNT", "Chagoopa Plateau",    10360, "Southern Sierra",  36.497,  -118.442),
     ("FRW:CA:MSNT", "Farewell Gap",        10250, "Southern Sierra",  36.412,  -118.583),
-    # Central Sierra — Sonora / Tioga
+    # Central Sierra — Sonora / Tioga / Mammoth corridor
+    ("317:CA:SNTL", "Agnew Meadows",        8340, "Central Sierra",   37.686,  -119.087),
     ("846:CA:SNTL", "Virginia Lakes Ridge", 9400, "Central Sierra",   38.073,  -119.234),
     ("771:CA:SNTL", "Sonora Pass",          8770, "Central Sierra",   38.310,  -119.600),
     ("574:CA:SNTL", "Leavitt Lake",         9600, "Central Sierra",   38.276,  -119.613),
@@ -50,6 +52,33 @@ STATIONS = [
     ("463:CA:SNTL", "Echo Peak",            7650, "Tahoe / Carson",   38.849,  -120.080),
     ("724:CA:SNTL", "Rubicon #2",           7560, "Tahoe / Carson",   38.999,  -120.131),
 ]
+
+# ── Ski resort catalogue ───────────────────────────────────────────────────────
+# (id, name, base_ft, summit_ft, lat, lon)
+RESORTS = [
+    ("resort_mammoth",    "Mammoth Mountain",     7953, 11053, 37.630, -119.032),
+    ("resort_june",       "June Mountain",        7545, 10135, 37.770, -119.081),
+    ("resort_palisades",  "Palisades Tahoe",      6200,  8700, 39.197, -120.235),
+    ("resort_northstar",  "Northstar California", 6330,  8610, 39.274, -120.121),
+    ("resort_heavenly",   "Heavenly Mountain",    6540, 10067, 38.935, -119.940),
+    ("resort_kirkwood",   "Kirkwood Mountain",    7800,  9800, 38.685, -120.065),
+    ("resort_sierra",     "Sierra-at-Tahoe",      6640,  8852, 38.800, -120.080),
+    ("resort_sugarbowl",  "Sugar Bowl",           6883,  8383, 39.303, -120.360),
+    ("resort_bearvalley", "Bear Valley",          7000,  8500, 38.465, -120.035),
+]
+
+# SNOTEL triplets blended for each resort (2-3 nearest stations)
+RESORT_STATIONS = {
+    "resort_mammoth":    ["317:CA:SNTL", "846:CA:SNTL"],
+    "resort_june":       ["317:CA:SNTL", "846:CA:SNTL"],
+    "resort_palisades":  ["784:CA:SNTL", "848:CA:SNTL", "809:CA:SNTL"],
+    "resort_northstar":  ["784:CA:SNTL", "848:CA:SNTL"],
+    "resort_heavenly":   ["463:CA:SNTL", "1067:CA:SNTL"],
+    "resort_kirkwood":   ["1067:CA:SNTL", "462:CA:SNTL", "463:CA:SNTL"],
+    "resort_sierra":     ["463:CA:SNTL", "1067:CA:SNTL"],
+    "resort_sugarbowl":  ["848:CA:SNTL", "809:CA:SNTL"],
+    "resort_bearvalley": ["1067:CA:SNTL", "462:CA:SNTL"],
+}
 
 REGION_COLORS = {
     "Southern Sierra": "#e53e3e",
@@ -155,6 +184,13 @@ HTML = """
       flex-shrink: 0;
       border: 2px solid rgba(0,0,0,0.25);
     }
+    .legend-diamond {
+      width: 10px; height: 10px;
+      background: #805ad5;
+      flex-shrink: 0;
+      border: 2px solid rgba(0,0,0,0.25);
+      transform: rotate(45deg);
+    }
 
     /* ── Results card ── */
     .card {
@@ -180,6 +216,9 @@ HTML = """
       border-radius: 6px; padding: 1rem; color: #c53030;
       white-space: pre-wrap; font-family: monospace; font-size: 0.82rem;
     }
+    .elev-note {
+      font-size: 0.73rem; color: #718096; margin-top: 0.25rem;
+    }
   </style>
 </head>
 <body>
@@ -198,12 +237,20 @@ HTML = """
     <!-- Controls -->
     <div class="controls">
       <div>
-        <h2>Select Station</h2>
+        <h2>Select Location</h2>
         <p style="font-size:0.8rem;color:#718096;margin:0.25rem 0 0.75rem">
-          Click a dot on the map or choose from the list.
+          Click a marker on the map or choose from the list.
         </p>
-        <label for="station">Station</label>
+
+        <label for="station">Station or Resort</label>
         <select name="station" id="station">
+          <optgroup label="Ski Resorts">
+            {% for r in resorts %}
+            <option value="{{ r[0] }}" {% if r[0] == selected %}selected{% endif %}>
+              {{ r[1] }} &mdash; {{ "{:,}".format(r[2]) }}&ndash;{{ "{:,}".format(r[3]) }} ft
+            </option>
+            {% endfor %}
+          </optgroup>
           {% for region, stations in groups.items() %}
           <optgroup label="{{ region }}">
             {% for s in stations %}
@@ -216,6 +263,16 @@ HTML = """
         </select>
       </div>
 
+      <!-- Elevation picker — shown only for resorts -->
+      <div id="elev-picker" style="display:none">
+        <label for="elevation_type">Elevation</label>
+        <select name="elevation_type" id="elevation_type">
+          <option value="base" {% if elevation_type == 'base' %}selected{% endif %} id="opt-base">Base</option>
+          <option value="summit" {% if elevation_type == 'summit' %}selected{% endif %} id="opt-summit">Summit</option>
+        </select>
+        <p class="elev-note" id="elev-note">Forecast adjusted to selected elevation via 15%/1000 ft lapse rate.</p>
+      </div>
+
       <div>
         <label for="trip_date">Trip date</label>
         <input type="date" name="trip_date" id="trip_date"
@@ -224,11 +281,15 @@ HTML = """
 
       <div>
         <button type="submit">Run Forecast</button>
-        <div class="spinner" id="spinner">Fetching data — ~30 sec…</div>
+        <div class="spinner" id="spinner">Fetching data &mdash; this may take ~30&ndash;90 sec&hellip;</div>
       </div>
 
       <div>
         <div class="legend">
+          <div class="legend-item">
+            <div class="legend-diamond"></div>
+            <span>Ski Resort (composite SNOTEL blend)</span>
+          </div>
           <div class="legend-item">
             <div class="legend-dot" style="background:#e53e3e"></div>
             <span>Southern Sierra (Whitney area)</span>
@@ -272,86 +333,182 @@ HTML = """
   {% endif %}
 
   <script>
-    // ── Station data injected from Python ──────────────────────────────────────
-    const STATIONS = {{ stations_json | safe }};
-    const SELECTED = "{{ selected }}";
+    // ── Data injected from Python ──────────────────────────────────────────────
+    var SNOTEL_STATIONS = {{ stations_json | safe }};
+    var RESORT_LIST = {{ resorts_json | safe }};
+    var SELECTED = "{{ selected }}";
 
-    const REGION_COLOR = {
+    var REGION_COLOR = {
       "Southern Sierra": "#e53e3e",
       "Central Sierra":  "#d69e2e",
-      "Tahoe / Carson":  "#3182ce",
+      "Tahoe / Carson":  "#3182ce"
     };
 
     // ── Map setup ──────────────────────────────────────────────────────────────
-    const map = L.map('map').setView([37.8, -119.3], 7);
+    var map = L.map('map').setView([38.2, -119.5], 7);
 
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
-      maxZoom: 13,
+      attribution: '\u00a9 <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+      maxZoom: 13
     }).addTo(map);
 
-    const select = document.getElementById('station');
-    const markers = {};
+    var select = document.getElementById('station');
+    var snotelMarkers = {};
+    var resortMarkers = {};
 
-    function makeMarker(station, selected) {
-      const [triplet, name, elev, region, lat, lon] = station;
-      const color = REGION_COLOR[region] || "#666";
-      const isSelected = triplet === selected;
-
-      const marker = L.circleMarker([lat, lon], {
-        radius: isSelected ? 10 : 7,
+    // ── SNOTEL station markers ─────────────────────────────────────────────────
+    function makeSnotelMarker(station, selectedId) {
+      var triplet = station[0], name = station[1], elev = station[2];
+      var region = station[3], lat = station[4], lon = station[5];
+      var color = REGION_COLOR[region] || '#666';
+      var isSel = triplet === selectedId;
+      var m = L.circleMarker([lat, lon], {
+        radius: isSel ? 10 : 7,
         fillColor: color,
-        color: isSelected ? "#1a202c" : "rgba(0,0,0,0.3)",
-        weight: isSelected ? 2.5 : 1.5,
-        fillOpacity: isSelected ? 1.0 : 0.75,
+        color: isSel ? '#1a202c' : 'rgba(0,0,0,0.3)',
+        weight: isSel ? 2.5 : 1.5,
+        fillOpacity: isSel ? 1.0 : 0.75
       }).addTo(map);
-
-      marker.bindTooltip(
-        `<strong>${name}</strong><br>${elev.toLocaleString()} ft · ${region}`,
-        { direction: "top", offset: [0, -6] }
+      m.bindTooltip(
+        '<strong>' + name + '</strong><br>' + elev.toLocaleString() + ' ft \u00b7 ' + region,
+        {direction: 'top', offset: [0, -6]}
       );
-
-      marker.on('click', () => {
+      m.on('click', function() {
         select.value = triplet;
-        updateMarkers(triplet);
+        onStationChange();
       });
-
-      return marker;
+      return m;
     }
 
-    function updateMarkers(selectedTriplet) {
-      STATIONS.forEach(station => {
-        const [triplet, , , region, lat, lon] = station;
-        const color = REGION_COLOR[region] || "#666";
-        const isSelected = triplet === selectedTriplet;
-        const m = markers[triplet];
+    function updateSnotelMarkers(selectedId) {
+      SNOTEL_STATIONS.forEach(function(s) {
+        var m = snotelMarkers[s[0]];
         if (!m) return;
+        var color = REGION_COLOR[s[3]] || '#666';
+        var isSel = s[0] === selectedId;
         m.setStyle({
-          radius: isSelected ? 10 : 7,
+          radius: isSel ? 10 : 7,
           fillColor: color,
-          color: isSelected ? "#1a202c" : "rgba(0,0,0,0.3)",
-          weight: isSelected ? 2.5 : 1.5,
-          fillOpacity: isSelected ? 1.0 : 0.75,
+          color: isSel ? '#1a202c' : 'rgba(0,0,0,0.3)',
+          weight: isSel ? 2.5 : 1.5,
+          fillOpacity: isSel ? 1.0 : 0.75
         });
-        if (isSelected) m.bringToFront();
+        if (isSel) m.bringToFront();
       });
     }
 
-    // Build markers
-    STATIONS.forEach(station => {
-      markers[station[0]] = makeMarker(station, SELECTED);
+    // ── Ski resort markers (purple diamond) ───────────────────────────────────
+    function resortDivIcon(isSel) {
+      var sz = isSel ? 14 : 10;
+      var border = isSel ? '2.5px solid #1a202c' : '1.5px solid rgba(0,0,0,0.4)';
+      return L.divIcon({
+        className: '',
+        html: '<div style="width:' + sz + 'px;height:' + sz + 'px;background:#805ad5;border:' + border + ';transform:rotate(45deg)"></div>',
+        iconSize: [sz, sz],
+        iconAnchor: [sz / 2, sz / 2],
+        tooltipAnchor: [0, -sz / 2]
+      });
+    }
+
+    function makeResortMarker(resort, selectedId) {
+      var id = resort[0], name = resort[1], base = resort[2];
+      var summit = resort[3], lat = resort[4], lon = resort[5];
+      var isSel = id === selectedId;
+      var m = L.marker([lat, lon], {icon: resortDivIcon(isSel)}).addTo(map);
+      m.bindTooltip(
+        '<strong>' + name + '</strong><br>Base: ' + base.toLocaleString() + ' ft / Summit: ' + summit.toLocaleString() + ' ft',
+        {direction: 'top', offset: [0, -8]}
+      );
+      m.on('click', function() {
+        select.value = id;
+        onStationChange();
+      });
+      return m;
+    }
+
+    function updateResortMarkers(selectedId) {
+      RESORT_LIST.forEach(function(r) {
+        var m = resortMarkers[r[0]];
+        if (!m) return;
+        var isSel = r[0] === selectedId;
+        m.setIcon(resortDivIcon(isSel));
+        if (isSel) m.bringToFront();
+      });
+    }
+
+    // Build all markers
+    SNOTEL_STATIONS.forEach(function(s) {
+      snotelMarkers[s[0]] = makeSnotelMarker(s, SELECTED);
+    });
+    RESORT_LIST.forEach(function(r) {
+      resortMarkers[r[0]] = makeResortMarker(r, SELECTED);
     });
 
-    // Pan to selected station on load
-    const sel = STATIONS.find(s => s[0] === SELECTED);
-    if (sel) map.setView([sel[4], sel[5]], 9);
+    // ── Elevation picker logic ─────────────────────────────────────────────────
+    function updateElevPicker(val) {
+      var picker = document.getElementById('elev-picker');
+      var isResort = val.indexOf('resort_') === 0;
+      picker.style.display = isResort ? 'block' : 'none';
+      if (isResort) {
+        var resort = null;
+        for (var i = 0; i < RESORT_LIST.length; i++) {
+          if (RESORT_LIST[i][0] === val) { resort = RESORT_LIST[i]; break; }
+        }
+        if (resort) {
+          document.getElementById('opt-base').textContent = 'Base (' + resort[2].toLocaleString() + ' ft)';
+          document.getElementById('opt-summit').textContent = 'Summit (' + resort[3].toLocaleString() + ' ft)';
+        }
+      }
+    }
 
-    // Dropdown → update map highlight + pan
-    select.addEventListener('change', () => {
-      const triplet = select.value;
-      updateMarkers(triplet);
-      const st = STATIONS.find(s => s[0] === triplet);
-      if (st) map.setView([st[4], st[5]], 9);
+    // ── Unified change handler ─────────────────────────────────────────────────
+    function onStationChange() {
+      var val = select.value;
+      updateElevPicker(val);
+
+      var isResort = val.indexOf('resort_') === 0;
+      if (isResort) {
+        updateResortMarkers(val);
+        updateSnotelMarkers('');
+        var r = null;
+        for (var i = 0; i < RESORT_LIST.length; i++) {
+          if (RESORT_LIST[i][0] === val) { r = RESORT_LIST[i]; break; }
+        }
+        if (r) map.setView([r[4], r[5]], 9);
+      } else {
+        updateSnotelMarkers(val);
+        updateResortMarkers('');
+        var st = null;
+        for (var i = 0; i < SNOTEL_STATIONS.length; i++) {
+          if (SNOTEL_STATIONS[i][0] === val) { st = SNOTEL_STATIONS[i]; break; }
+        }
+        if (st) map.setView([st[4], st[5]], 9);
+      }
+    }
+
+    // Wire up dropdown
+    select.addEventListener('change', onStationChange);
+
+    // Initialise on page load
+    document.addEventListener('DOMContentLoaded', function() {
+      updateElevPicker(SELECTED);
+      // Pan to selected location
+      var isResort = SELECTED.indexOf('resort_') === 0;
+      if (isResort) {
+        for (var i = 0; i < RESORT_LIST.length; i++) {
+          if (RESORT_LIST[i][0] === SELECTED) {
+            map.setView([RESORT_LIST[i][4], RESORT_LIST[i][5]], 9);
+            break;
+          }
+        }
+      } else {
+        for (var i = 0; i < SNOTEL_STATIONS.length; i++) {
+          if (SNOTEL_STATIONS[i][0] === SELECTED) {
+            map.setView([SNOTEL_STATIONS[i][4], SNOTEL_STATIONS[i][5]], 9);
+            break;
+          }
+        }
+      }
     });
 
     // Loading spinner on submit
@@ -375,9 +532,12 @@ def index():
 
     ctx = dict(
         groups=groups,
+        resorts=RESORTS,
         stations_json=json.dumps(STATIONS),
+        resorts_json=json.dumps(RESORTS),
         selected=default_triplet,
         trip_date_str=default_trip_date,
+        elevation_type="base",
         chart_b64=None,
         error=None,
         latest_swe="—",
@@ -388,16 +548,21 @@ def index():
     )
 
     if request.method == "POST":
-        triplet = request.form.get("station", default_triplet)
+        selection = request.form.get("station", default_triplet)
         trip_date_str = request.form.get("trip_date", default_trip_date)
-        ctx["selected"] = triplet
+        elevation_type = request.form.get("elevation_type", "base")
+        ctx["selected"] = selection
         ctx["trip_date_str"] = trip_date_str
+        ctx["elevation_type"] = elevation_type
 
         try:
             trip_date = date.fromisoformat(trip_date_str)
-            ctx["chart_b64"], ctx["latest_swe"], ctx["pct_median"], ctx["proj_swe"] = (
-                run_forecast(triplet, trip_date)
-            )
+            if selection.startswith("resort_"):
+                result = run_resort_forecast(selection, elevation_type, trip_date)
+            else:
+                result = run_snotel_forecast(selection, trip_date)
+            ctx["chart_b64"], ctx["latest_swe"], ctx["pct_median"], ctx["proj_swe"] = result
+
             try:
                 pct = float(ctx["pct_median"])
                 ctx["swe_class"] = "high" if pct >= 75 else ("med" if pct >= 40 else "low")
@@ -414,7 +579,9 @@ def index():
     return render_template_string(HTML, **ctx)
 
 
-def run_forecast(triplet: str, trip_date: date):
+# ── Single-station forecast (existing behaviour) ───────────────────────────────
+
+def run_snotel_forecast(triplet: str, trip_date: date):
     station_name = next((name for t, name, *_ in STATIONS if t == triplet), triplet)
 
     current_df = fetch_snotel(CURRENT_WATER_YEAR_START, date.today(), triplet)
@@ -423,16 +590,98 @@ def run_forecast(triplet: str, trip_date: date):
     hist_median = get_historical_median_for(triplet)
     extrap_df = extrapolate_melt(current_df, hist_median, trip_date)
 
-    swe_series = current_df["SWE_in"].dropna()
-    latest = swe_series.iloc[-1] if not swe_series.empty else None
-    latest_str = f"{latest:.1f}" if latest is not None else "n/a"
+    return _build_result(current_df, hist_median, extrap_df, station_name, trip_date)
 
-    last_dowy = day_of_water_year(swe_series.index[-1]) if not swe_series.empty else None
+
+# ── Resort composite forecast ──────────────────────────────────────────────────
+# Method:
+#   1. Fetch current-year SWE for each contributing SNOTEL station.
+#   2. Geometric mean across stations per day:  exp(mean(log(SWE_i)))
+#   3. Elevation lapse adjustment: +/-15% per 1000 ft relative to mean station elev.
+#   4. Repeat steps 1-3 for historical medians, then run the same ratio forecast.
+
+EPS = 0.01          # clamp floor before log to avoid log(0)
+LAPSE_PCT = 0.15    # fractional SWE change per 1000 ft elevation
+
+def _geo_mean_series(df: pd.DataFrame) -> pd.Series:
+    """Geometric mean of columns per row, ignoring NaN."""
+    log_mean = np.log(df.clip(lower=EPS)).mean(axis=1)
+    result = np.exp(log_mean)
+    result[df.isna().all(axis=1)] = np.nan
+    return result
+
+
+def run_resort_forecast(resort_id: str, elevation_type: str, trip_date: date):
+    resort = next(r for r in RESORTS if r[0] == resort_id)
+    resort_name, base_ft, summit_ft = resort[1], resort[2], resort[3]
+    target_elev = base_ft if elevation_type == "base" else summit_ft
+
+    triplets = RESORT_STATIONS[resort_id]
+
+    # Mean elevation of contributing stations (for lapse reference point)
+    station_elevs = [s[2] for s in STATIONS if s[0] in triplets]
+    mean_station_elev = float(np.mean(station_elevs)) if station_elevs else target_elev
+    lapse = LAPSE_PCT * (target_elev - mean_station_elev) / 1000.0
+
+    # ── Current water year ─────────────────────────────────────────────────────
+    cur_series = {}
+    for t in triplets:
+        df = fetch_snotel(CURRENT_WATER_YEAR_START, date.today(), t)
+        if not df.empty and "SWE_in" in df.columns:
+            cur_series[t] = df["SWE_in"].rename(t)
+
+    if not cur_series:
+        raise ValueError("No current-year data available for any contributing station.")
+
+    aligned_cur = pd.concat(list(cur_series.values()), axis=1)
+    adjusted_cur = (_geo_mean_series(aligned_cur) * (1.0 + lapse)).clip(lower=0)
+
+    composite_df = pd.DataFrame({"SWE_in": adjusted_cur})
+    composite_df["dowy"] = composite_df.index.map(day_of_water_year)
+
+    # ── Historical medians ─────────────────────────────────────────────────────
+    hist_list = []
+    for t in triplets:
+        try:
+            hist_list.append(get_historical_median_for(t))
+        except Exception as e:
+            print(f"  Warning: history unavailable for {t}: {e}")
+
+    if not hist_list:
+        raise ValueError("No historical data available for any contributing station.")
+
+    m_geo  = (_geo_mean_series(pd.concat([h["median_swe"].rename(i) for i, h in enumerate(hist_list)], axis=1)) * (1.0 + lapse)).clip(lower=0)
+    p25_geo = (_geo_mean_series(pd.concat([h["p25_swe"].rename(i)    for i, h in enumerate(hist_list)], axis=1)) * (1.0 + lapse)).clip(lower=0)
+    p75_geo = (_geo_mean_series(pd.concat([h["p75_swe"].rename(i)    for i, h in enumerate(hist_list)], axis=1)) * (1.0 + lapse)).clip(lower=0)
+
+    composite_hist = pd.DataFrame({
+        "median_swe": m_geo,
+        "p25_swe":    p25_geo,
+        "p75_swe":    p75_geo,
+    })
+
+    # ── Extrapolate and plot ───────────────────────────────────────────────────
+    extrap_df = extrapolate_melt(composite_df, composite_hist, trip_date)
+
+    elev_label = "base" if elevation_type == "base" else "summit"
+    display_name = f"{resort_name} ({elev_label}, {target_elev:,} ft) — composite SNOTEL blend"
+
+    return _build_result(composite_df, composite_hist, extrap_df, display_name, trip_date)
+
+
+# ── Shared result builder ──────────────────────────────────────────────────────
+
+def _build_result(current_df, hist_median, extrap_df, display_name, trip_date):
+    swe_series = current_df["SWE_in"].dropna()
+    latest_str = f"{swe_series.iloc[-1]:.1f}" if not swe_series.empty else "n/a"
+
     pct_str = "n/a"
-    if last_dowy is not None and last_dowy in hist_median.index:
-        med_now = hist_median.loc[last_dowy, "median_swe"]
-        if med_now > 0 and latest is not None:
-            pct_str = f"{100 * latest / med_now:.0f}"
+    if not swe_series.empty:
+        last_dowy = day_of_water_year(swe_series.index[-1])
+        if last_dowy in hist_median.index:
+            med_now = hist_median.loc[last_dowy, "median_swe"]
+            if med_now > 0:
+                pct_str = f"{100 * swe_series.iloc[-1] / med_now:.0f}"
 
     proj_str = "n/a"
     if not extrap_df.empty:
@@ -441,7 +690,7 @@ def run_forecast(triplet: str, trip_date: date):
             proj_str = f"{trip_row['SWE_projected'].values[0]:.1f}"
 
     fig = make_plot(current_df, hist_median, extrap_df,
-                    station_name=station_name, trip_date=trip_date)
+                    station_name=display_name, trip_date=trip_date)
 
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=130)
@@ -453,5 +702,5 @@ def run_forecast(triplet: str, trip_date: date):
 
 
 if __name__ == "__main__":
-    print("Starting server → http://localhost:8080")
+    print("Starting server \u2192 http://localhost:8080")
     app.run(debug=True, port=8080)
